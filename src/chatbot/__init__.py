@@ -1,4 +1,5 @@
 import os
+import sqlite3
 
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -36,6 +37,31 @@ CLIENT = OpenAI(
     api_key=os.getenv("API_KEY"),
     base_url=os.getenv("BASE_URL"),
 )
+
+DB_PATH = "chatbot.db"  # SQLite 持久化文件
+DB = sqlite3.connect(DB_PATH)
+DB.execute(
+    """
+    CREATE TABLE IF NOT EXISTS sessions (
+        session_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        summary TEXT,
+        window_start INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    )
+    """
+)
+DB.execute(
+    """
+    CREATE TABLE IF NOT EXISTS messages (
+        session_id INTEGER NOT NULL REFERENCES sessions(session_id),
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    )
+    """
+)
+DB.commit()
 
 
 def invoke(messages, stream=True):
@@ -89,15 +115,13 @@ def summarize(transcript):
     return resp.choices[0].message.content
 
 
-def select_expired(messages):
+def select_expired(messages, window_start):
     """挑选待压缩内容：返回 (旧摘要或None, 过期的 WINDOW 轮, 保留的轮次)；无需压缩时返回 None。"""
-    history = messages[1:]
-    old_summary = None
-    if history and history[0]["role"] == "system":  # 上一次的摘要
-        old_summary = history[0]["content"]
-        history = history[1:]
+    prefix = messages[1:window_start]  # 摘要消息（如有）
+    history = messages[window_start:]  # 当前窗口内的原始轮次
     if len(history) < WINDOW * 4:  # 不足 2*WINDOW 轮，无需压缩
         return None
+    old_summary = prefix[0]["content"] if prefix else None
     return old_summary, history[: WINDOW * 2], history[WINDOW * 2:]
 
 
@@ -108,41 +132,116 @@ def build_transcript(old_summary, expired):
     return "\n".join(parts)
 
 
-def compress(messages):
-    """历史达到 2*WINDOW 轮时，把最旧的 WINDOW 轮压缩成摘要，空出 WINDOW 轮空间。"""
-    selected = select_expired(messages)
+def compress(messages, window_start):
+    """历史达到 2*WINDOW 轮时，把最旧的 WINDOW 轮压缩成摘要，空出 WINDOW 轮空间。
+
+    返回 (新的 messages, 新的 window_start)。
+    """
+    selected = select_expired(messages, window_start)
     if selected is None:
-        return messages
+        return messages, window_start
     old_summary, expired, keep = selected
 
     print("[正在压缩历史...]")
     summary = summarize(build_transcript(old_summary, expired))
-    return [
+    new_messages = [
         messages[0],
         {"role": "system", "content": "以下是之前对话的摘要：\n" + summary},
         *keep,
     ]
+    return new_messages, len(new_messages) - len(keep)  # 新窗口起始：跳过 system + 摘要
+
+
+def new_session() -> int:
+    """创建新会话，返回会话 id。"""
+    cur = DB.execute("INSERT INTO sessions DEFAULT VALUES")
+    DB.commit()
+    return cur.lastrowid
+
+
+def load_session():
+    """加载最近的会话。返回 (session_id, summary, window_start)；无会话返回 None。"""
+    row = DB.execute(
+        "SELECT session_id, summary, window_start FROM sessions"
+        " ORDER BY session_id DESC LIMIT 1"
+    ).fetchone()
+    return tuple(row) if row else None
+
+
+def load_messages(session_id, window_start):
+    """加载窗口内的消息（window_start 为 0 表示全部）。"""
+    return [
+        {"role": role, "content": content}
+        for role, content in DB.execute(
+            "SELECT role, content FROM messages"
+            " WHERE session_id = ? AND rowid >= ? ORDER BY rowid",
+            (session_id, window_start),
+        )
+    ]
+
+
+def save_message(session_id, role, content) -> None:
+    """追加一条消息到 messages 表（append-only）。"""
+    DB.execute(
+        "INSERT INTO messages (session_id, role, content) VALUES (?, ?, ?)",
+        (session_id, role, content),
+    )
+    DB.commit()
+
+
+def save_session(session_id, summary) -> None:
+    """按 session_id 更新会话状态：摘要与窗口起点。
+
+    窗口起点 = 最新 WINDOW*2 条消息中最早的 rowid（即压缩后保留轮次的第一条）。
+    """
+    DB.execute(
+        "UPDATE sessions SET summary = ?,"
+        " window_start = (SELECT MIN(rowid) FROM (SELECT rowid FROM messages"
+        "   WHERE session_id = ? ORDER BY rowid DESC LIMIT ?)),"
+        " updated_at = datetime('now', 'localtime')"
+        " WHERE session_id = ?",
+        (summary, session_id, WINDOW * 2, session_id),
+    )
+    DB.commit()
 
 
 def main() -> None:
-    print("Chatbot 已启动，Ctrl+C 退出。")
+    session = load_session()
+    summary, messages = None, []
+    if session:
+        session_id, summary, window_start = session
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        if summary:  # 有历史摘要，作为第二条 system 消息
+            messages.append({"role": "system", "content": summary})
+        messages += load_messages(session_id, window_start)
 
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    turns = 0
+    if len(messages) > 1:  # 有可恢复的会话
+        window_start = 2 if summary else 1  # 有摘要时窗口从下标 2 开始
+        print(f"已恢复会话 #{session_id}，继续对话，Ctrl+C 退出。")
+    else:  # 无会话或空会话：新建
+        session_id = new_session()
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        window_start = 1  # 当前窗口在 messages 中的起始下标（system 之后）
+        print(f"Chatbot 已启动，新会话 #{session_id}，Ctrl+C 退出。")
+
     while True:
         try:
             user_input = input("\n你: ").strip()
             if not user_input:
                 continue
             messages.append({"role": "user", "content": user_input})
+            save_message(session_id, "user", user_input)
 
             stream = invoke(messages)
             print("AI: ", end="", flush=True)
             reply = render(stream)
             messages.append({"role": "assistant", "content": reply})
-            turns += 1
-            if turns % WINDOW == 0:  # 每 WINDOW 轮才做一次压缩
-                messages = compress(messages)
+            save_message(session_id, "assistant", reply)
+
+            # 窗口满 2*WINDOW 轮才压缩（与每 WINDOW 轮一次的节奏等价）
+            if len(messages) - window_start >= WINDOW * 4:
+                messages, window_start = compress(messages, window_start)
+                save_session(session_id, messages[1]["content"])
         except KeyboardInterrupt:
             print("\n再见！")
             break

@@ -6,6 +6,7 @@
 
 - 流式输出，逐字打印回复
 - 对话记忆：滚动窗口 + 摘要压缩，长期对话不丢关键信息
+- SQLite 持久化：重启后自动恢复上次会话
 - 系统提示词：定义 AI 的角色与输出要求
 - 按模型自动附加扩展参数（如思考模式开关）
 - 每轮对话打印输入/输出 token 用量
@@ -44,19 +45,39 @@ MODEL=gpt-4o-mini
 uv run chatbot
 ```
 
-输入内容回车即可对话，`Ctrl+C` 退出。
+输入内容回车即可对话，`Ctrl+C` 退出。再次启动会自动恢复最近一次会话，
+删除项目根目录的 `chatbot.db` 即可开始全新对话。
 
 ## 记忆管理：滚动窗口 + 摘要压缩
 
-历史通过 `messages` 数组维护（1 轮 = user + assistant 两条消息），由 `WINDOW`
-（默认 3）控制规模：
+内存中的 `messages` 视图为 `[系统提示词, 摘要(如有), 窗口内轮次...]`
+（1 轮 = user + assistant 两条消息），由 `WINDOW`（默认 3）控制规模：
 
 1. 对话持续累积，最多保留 `2 * WINDOW` 轮原始历史
-2. 每完成 `WINDOW` 轮检查一次：历史已满时，把最旧的 `WINDOW` 轮压缩成一段摘要
-3. 摘要以 system 消息形式常驻，之后的压缩会把旧摘要与新的过期轮次合并重摘（滚动摘要）
+2. 窗口满 `2 * WINDOW` 轮时触发压缩：最旧的 `WINDOW` 轮交给大模型生成摘要
+3. 摘要滚动合并（新摘要 = 旧摘要 + 过期轮次），空出 `WINDOW` 轮空间
 
-即 `WINDOW=3` 时：第 6、9、12... 轮触发压缩，每次空出 3 轮空间，模型始终能看到
+即 `WINDOW=3` 时：第 6、9、12... 轮触发压缩，模型始终能看到
 「系统提示词 + 对话摘要 + 最近 3 轮」。
+
+## SQLite 持久化
+
+数据存储在项目根目录 `chatbot.db`，两张表：
+
+```sql
+-- 会话状态（当前视图的快照）
+sessions (session_id, summary, window_start, created_at, updated_at)
+
+-- 消息日志（append-only，只插入不修改）
+messages (session_id, role, content, created_at)
+```
+
+- `sessions.summary`：当前滚动摘要，首次压缩前为 NULL
+- `sessions.window_start`：窗口内第一条消息的 rowid，0 表示全部
+- `messages`：纯对话日志，过期消息不删除、完整留档，顺序由隐式 rowid 保证
+
+启动时自动恢复最近的会话：按 `summary` 和 `window_start` 重建内存视图
+（提示词 + 摘要 + 窗口内消息）；压缩时更新 sessions 行，普通消息只做单条 INSERT。
 
 ## 扩展参数
 
@@ -78,8 +99,21 @@ src/chatbot/__init__.py   # 全部代码
 .env.example              # 环境变量模板
 ```
 
+模型调用：
+
 - `invoke(messages, stream)`：调用大模型的统一入口，支持流式/非流式
 - `render(stream)`：流式打印回复与 token 用量，返回完整文本
-- `select_expired / build_transcript / compress`：记忆压缩（选择、拼接、编排）
+
+记忆压缩：
+
+- `select_expired / build_transcript / compress`：选择、拼接、编排
 - `summarize`：非流式调用大模型生成摘要
-- `main()`：交互主循环，维护对话记忆并按轮次触发压缩
+
+持久化：
+
+- `new_session / load_session / save_session`：会话的创建与状态读写
+- `load_messages / save_message`：消息的读取与追加
+
+入口：
+
+- `main()`：交互主循环，维护记忆视图并按窗口大小触发压缩
