@@ -6,7 +6,8 @@
 
 - 流式输出，逐字打印回复
 - 对话记忆：滚动窗口 + 摘要压缩，长期对话不丢关键信息
-- SQLite 持久化：重启后自动恢复上次会话
+- SQLite 持久化：重启后自动恢复最近会话
+- 多会话管理：`/new` 新建会话，`/resume` 按标题选择恢复历史会话
 - 系统提示词：定义 AI 的角色与输出要求
 - 按模型自动附加扩展参数（如思考模式开关）
 - 每轮对话打印输入/输出 token 用量
@@ -45,8 +46,17 @@ MODEL=gpt-4o-mini
 uv run chatbot
 ```
 
-输入内容回车即可对话，`Ctrl+C` 退出。再次启动会自动恢复最近一次会话，
-删除项目根目录的 `chatbot.db` 即可开始全新对话。
+输入内容回车即可对话，`Ctrl+C` 退出。
+
+### 命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `/new` | 新建会话（当前会话保留，可随时恢复） |
+| `/resume` | 列出所有历史会话，输入编号恢复 |
+
+会话标题取首条用户消息的前 20 个字。启动时自动恢复最近一次会话，
+删除项目根目录的 `chatbot.db` 即可清空全部历史。
 
 ## 记忆管理：滚动窗口 + 摘要压缩
 
@@ -66,12 +76,13 @@ uv run chatbot
 
 ```sql
 -- 会话状态（当前视图的快照）
-sessions (session_id, summary, window_start, created_at, updated_at)
+sessions (session_id, title, summary, window_start, created_at, updated_at)
 
 -- 消息日志（append-only，只插入不修改）
 messages (session_id, role, content, created_at)
 ```
 
+- `sessions.title`：会话标题，首条用户消息的前 20 字，只设置一次
 - `sessions.summary`：当前滚动摘要，首次压缩前为 NULL
 - `sessions.window_start`：窗口内第一条消息的 rowid，0 表示全部
 - `messages`：纯对话日志，过期消息不删除、完整留档，顺序由隐式 rowid 保证
@@ -113,6 +124,12 @@ src/chatbot/__init__.py   # 全部代码
 
 - `new_session / load_session / save_session`：会话的创建与状态读写
 - `load_messages / save_message`：消息的读取与追加
+- `load_view / list_sessions / set_title`：视图重建、会话列表、标题设置
+
+命令处理：
+
+- `handle_command`：`/` 命令统一分发
+- `handle_new / handle_resume`：新建与恢复会话
 
 入口：
 

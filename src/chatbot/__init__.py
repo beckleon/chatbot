@@ -44,6 +44,7 @@ DB.execute(
     """
     CREATE TABLE IF NOT EXISTS sessions (
         session_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT,
         summary TEXT,
         window_start INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
@@ -180,6 +181,36 @@ def load_messages(session_id, window_start):
     ]
 
 
+def load_view(session_id):
+    """按会话 id 重建内存视图。返回 (messages, window_start)。"""
+    summary, window_start = DB.execute(
+        "SELECT summary, window_start FROM sessions WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if summary:  # 有历史摘要，作为第二条 system 消息
+        messages.append({"role": "system", "content": summary})
+    messages += load_messages(session_id, window_start)
+    return messages, (2 if summary else 1)
+
+
+def list_sessions():
+    """列出所有会话（新的在前）。返回 (session_id, title, updated_at) 列表。"""
+    return DB.execute(
+        "SELECT session_id, title, updated_at FROM sessions ORDER BY session_id DESC"
+    ).fetchall()
+
+
+def set_title(session_id, text) -> None:
+    """设置会话标题：首条用户消息的前 20 字（仅一次，之后不再覆盖）。"""
+    DB.execute(
+        "UPDATE sessions SET title = substr(?, 1, 20)"
+        " WHERE session_id = ? AND title IS NULL",
+        (text, session_id),
+    )
+    DB.commit()
+
+
 def save_message(session_id, role, content) -> None:
     """追加一条消息到 messages 表（append-only）。"""
     DB.execute(
@@ -205,32 +236,75 @@ def save_session(session_id, summary) -> None:
     DB.commit()
 
 
+def handle_new():
+    """处理 /new：新建会话。返回 (session_id, messages, window_start)。"""
+    session_id = new_session()
+    print(f"已创建新会话 #{session_id}。")
+    return session_id, [{"role": "system", "content": SYSTEM_PROMPT}], 1
+
+
+def handle_resume():
+    """处理 /resume：列出并恢复历史会话。取消或失败时返回 None。"""
+    sessions = list_sessions()
+    if not sessions:
+        print("没有可恢复的会话。")
+        return None
+    print("\n历史会话：")
+    for sid, title, updated_at in sessions:
+        print(f"  #{sid}  {title or '(无标题)'}  {updated_at}")
+    choice = input("输入要恢复的会话编号（回车取消）：").strip()
+    if not choice.isdigit():
+        print("已取消。")
+        return None
+    session_id = int(choice)
+    if session_id not in {s[0] for s in sessions}:
+        print("会话不存在。")
+        return None
+    messages, window_start = load_view(session_id)
+    if len(messages) == 1:  # 只有系统提示词，说明没有消息
+        print("该会话暂无消息。")
+        return None
+    print(f"已恢复会话 #{session_id}。")
+    return session_id, messages, window_start
+
+
+def handle_command(user_input, state):
+    """分发 / 开头的命令。返回 (session_id, messages, window_start)。"""
+    session_id, messages, window_start = state
+    if user_input == "/new":
+        return handle_new()
+    if user_input == "/resume":
+        return handle_resume() or state  # 取消时保持原状态
+    print(f"未知命令：{user_input}")
+    return state
+
+
 def main() -> None:
     session = load_session()
-    summary, messages = None, []
-    if session:
-        session_id, summary, window_start = session
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-        if summary:  # 有历史摘要，作为第二条 system 消息
-            messages.append({"role": "system", "content": summary})
-        messages += load_messages(session_id, window_start)
+    session_id = session[0] if session else new_session()
+    messages, window_start = load_view(session_id)
 
     if len(messages) > 1:  # 有可恢复的会话
-        window_start = 2 if summary else 1  # 有摘要时窗口从下标 2 开始
-        print(f"已恢复会话 #{session_id}，继续对话，Ctrl+C 退出。")
-    else:  # 无会话或空会话：新建
-        session_id = new_session()
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-        window_start = 1  # 当前窗口在 messages 中的起始下标（system 之后）
-        print(f"Chatbot 已启动，新会话 #{session_id}，Ctrl+C 退出。")
+        print(f"已恢复会话 #{session_id}。")
+    else:
+        print(f"新会话 #{session_id}。")
+    print("命令：/new 新会话，/resume 恢复历史会话；Ctrl+C 退出。")
 
     while True:
         try:
             user_input = input("\n你: ").strip()
             if not user_input:
                 continue
+
+            if user_input.startswith("/"):
+                session_id, messages, window_start = handle_command(
+                    user_input, (session_id, messages, window_start)
+                )
+                continue
+
             messages.append({"role": "user", "content": user_input})
             save_message(session_id, "user", user_input)
+            set_title(session_id, user_input)  # 首条用户消息生效
 
             stream = invoke(messages)
             print("AI: ", end="", flush=True)
