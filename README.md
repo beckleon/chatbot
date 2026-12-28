@@ -52,10 +52,11 @@ uv run chatbot
 
 | 命令 | 作用 |
 | --- | --- |
-| `/new` | 新建会话（当前会话保留，可随时恢复） |
-| `/resume` | 列出所有历史会话，输入编号恢复 |
+| `/new` | 新建会话（发送首条消息后才落库） |
+| `/resume` | 列出所有历史会话，输入序号恢复 |
 
-会话标题取首条用户消息的前 20 个字。启动时自动恢复最近一次会话，
+会话在收到首条用户消息时才创建，标题取该消息的前 20 个字；
+因此数据库中不会出现空会话记录。启动时自动恢复最近一次会话，
 删除项目根目录的 `chatbot.db` 即可清空全部历史。
 
 ## 记忆管理：滚动窗口 + 摘要压缩
@@ -76,19 +77,23 @@ uv run chatbot
 
 ```sql
 -- 会话状态（当前视图的快照）
-sessions (session_id, title, summary, window_start, created_at, updated_at)
+sessions (session_id TEXT PK, title, summary, window_start,
+          created_at REAL, updated_at REAL)
 
 -- 消息日志（append-only，只插入不修改）
-messages (session_id, role, content, created_at)
+messages (session_id TEXT, role, content, created_at REAL)
 ```
 
-- `sessions.title`：会话标题，首条用户消息的前 20 字，只设置一次
+- `session_id`：uuid（`uuid4`），由 `new_session_id()` 生成
+- `sessions.title`：会话标题，创建时取首条用户消息前 20 字
 - `sessions.summary`：当前滚动摘要，首次压缩前为 NULL
 - `sessions.window_start`：窗口内第一条消息的 rowid，0 表示全部
+- `created_at / updated_at`：Unix 时间戳（REAL，`unixepoch('now', 'subsec')`）
 - `messages`：纯对话日志，过期消息不删除、完整留档，顺序由隐式 rowid 保证
 
-启动时自动恢复最近的会话：按 `summary` 和 `window_start` 重建内存视图
-（提示词 + 摘要 + 窗口内消息）；压缩时更新 sessions 行，普通消息只做单条 INSERT。
+读写路径：启动时自动恢复最近的会话，按 `summary` 和 `window_start`
+重建内存视图；普通消息只做单条 INSERT；压缩时更新 sessions 行的
+摘要与窗口起点。
 
 ## 扩展参数
 
@@ -122,9 +127,10 @@ src/chatbot/__init__.py   # 全部代码
 
 持久化：
 
-- `new_session / load_session / save_session`：会话的创建与状态读写
+- `new_session_id / create_session`：生成 uuid、按标题创建会话
+- `load_session / load_view / list_sessions`：最近会话、视图重建、会话列表
 - `load_messages / save_message`：消息的读取与追加
-- `load_view / list_sessions / set_title`：视图重建、会话列表、标题设置
+- `save_session`：压缩后更新摘要与窗口起点
 
 命令处理：
 
@@ -133,4 +139,4 @@ src/chatbot/__init__.py   # 全部代码
 
 入口：
 
-- `main()`：交互主循环，维护记忆视图并按窗口大小触发压缩
+- `main()`：等待输入 → 命令分发 / 懒创建会话 → 保存消息 → 按需压缩

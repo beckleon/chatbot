@@ -1,5 +1,7 @@
 import os
 import sqlite3
+import uuid
+from datetime import datetime
 
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -43,22 +45,22 @@ DB = sqlite3.connect(DB_PATH)
 DB.execute(
     """
     CREATE TABLE IF NOT EXISTS sessions (
-        session_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT PRIMARY KEY,
         title TEXT,
         summary TEXT,
         window_start INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
-        updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        created_at REAL NOT NULL DEFAULT (unixepoch('now', 'subsec')),
+        updated_at REAL NOT NULL DEFAULT (unixepoch('now', 'subsec'))
     )
     """
 )
 DB.execute(
     """
     CREATE TABLE IF NOT EXISTS messages (
-        session_id INTEGER NOT NULL REFERENCES sessions(session_id),
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
         role TEXT NOT NULL,
         content TEXT NOT NULL,
-        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        created_at REAL NOT NULL DEFAULT (unixepoch('now', 'subsec'))
     )
     """
 )
@@ -153,18 +155,27 @@ def compress(messages, window_start):
     return new_messages, len(new_messages) - len(keep)  # 新窗口起始：跳过 system + 摘要
 
 
-def new_session() -> int:
-    """创建新会话，返回会话 id。"""
-    cur = DB.execute("INSERT INTO sessions DEFAULT VALUES")
+def new_session_id() -> str:
+    """生成新的会话 id（uuid4）。"""
+    return str(uuid.uuid4())
+
+
+def create_session(title: str) -> str:
+    """创建新会话（标题取首条用户消息前 20 字），返回会话 id。"""
+    session_id = new_session_id()
+    DB.execute(
+        "INSERT INTO sessions (session_id, title) VALUES (?, ?)",
+        (session_id, title[:20]),
+    )
     DB.commit()
-    return cur.lastrowid
+    return session_id
 
 
 def load_session():
     """加载最近的会话。返回 (session_id, summary, window_start)；无会话返回 None。"""
     row = DB.execute(
         "SELECT session_id, summary, window_start FROM sessions"
-        " ORDER BY session_id DESC LIMIT 1"
+        " ORDER BY created_at DESC LIMIT 1"
     ).fetchone()
     return tuple(row) if row else None
 
@@ -182,7 +193,7 @@ def load_messages(session_id, window_start):
 
 
 def load_view(session_id):
-    """按会话 id 重建内存视图。返回 (messages, window_start)。"""
+    """按会话 id 重建内存视图。返回 (summary, window_start, messages)。"""
     summary, window_start = DB.execute(
         "SELECT summary, window_start FROM sessions WHERE session_id = ?",
         (session_id,),
@@ -191,24 +202,14 @@ def load_view(session_id):
     if summary:  # 有历史摘要，作为第二条 system 消息
         messages.append({"role": "system", "content": summary})
     messages += load_messages(session_id, window_start)
-    return messages, (2 if summary else 1)
+    return summary, window_start, messages
 
 
 def list_sessions():
     """列出所有会话（新的在前）。返回 (session_id, title, updated_at) 列表。"""
     return DB.execute(
-        "SELECT session_id, title, updated_at FROM sessions ORDER BY session_id DESC"
+        "SELECT session_id, title, updated_at FROM sessions ORDER BY created_at DESC"
     ).fetchall()
-
-
-def set_title(session_id, text) -> None:
-    """设置会话标题：首条用户消息的前 20 字（仅一次，之后不再覆盖）。"""
-    DB.execute(
-        "UPDATE sessions SET title = substr(?, 1, 20)"
-        " WHERE session_id = ? AND title IS NULL",
-        (text, session_id),
-    )
-    DB.commit()
 
 
 def save_message(session_id, role, content) -> None:
@@ -229,7 +230,7 @@ def save_session(session_id, summary) -> None:
         "UPDATE sessions SET summary = ?,"
         " window_start = (SELECT MIN(rowid) FROM (SELECT rowid FROM messages"
         "   WHERE session_id = ? ORDER BY rowid DESC LIMIT ?)),"
-        " updated_at = datetime('now', 'localtime')"
+        " updated_at = unixepoch('now', 'subsec')"
         " WHERE session_id = ?",
         (summary, session_id, WINDOW * 2, session_id),
     )
@@ -237,40 +238,39 @@ def save_session(session_id, summary) -> None:
 
 
 def handle_new():
-    """处理 /new：新建会话。返回 (session_id, messages, window_start)。"""
-    session_id = new_session()
-    print(f"已创建新会话 #{session_id}。")
-    return session_id, [{"role": "system", "content": SYSTEM_PROMPT}], 1
+    """处理 /new：重置为空白会话（首条消息时才真正落库创建）。"""
+    print("已新建会话，发送首条消息后生效。")
+    return None, None, 1, [{"role": "system", "content": SYSTEM_PROMPT}]
 
 
 def handle_resume():
-    """处理 /resume：列出并恢复历史会话。取消或失败时返回 None。"""
+    """处理 /resume：列出并恢复历史会话。
+
+    返回 (session_id, summary, window_start, messages)；取消或失败返回 None。
+    """
     sessions = list_sessions()
     if not sessions:
         print("没有可恢复的会话。")
         return None
     print("\n历史会话：")
-    for sid, title, updated_at in sessions:
-        print(f"  #{sid}  {title or '(无标题)'}  {updated_at}")
-    choice = input("输入要恢复的会话编号（回车取消）：").strip()
-    if not choice.isdigit():
+    for i, (session_id, title, updated_at) in enumerate(sessions, 1):
+        time_str = datetime.fromtimestamp(updated_at).strftime("%Y-%m-%d %H:%M")
+        print(f"  {i}) {title or '(无标题)'}  {time_str}  ({session_id[:8]})")
+    choice = input("输入要恢复的序号（回车取消）：").strip()
+    if not choice.isdigit() or not 1 <= int(choice) <= len(sessions):
         print("已取消。")
         return None
-    session_id = int(choice)
-    if session_id not in {s[0] for s in sessions}:
-        print("会话不存在。")
-        return None
-    messages, window_start = load_view(session_id)
+    session_id = sessions[int(choice) - 1][0]
+    summary, window_start, messages = load_view(session_id)
     if len(messages) == 1:  # 只有系统提示词，说明没有消息
         print("该会话暂无消息。")
         return None
-    print(f"已恢复会话 #{session_id}。")
-    return session_id, messages, window_start
+    print(f"已恢复会话 {session_id[:8]}。")
+    return session_id, summary, window_start, messages
 
 
 def handle_command(user_input, state):
-    """分发 / 开头的命令。返回 (session_id, messages, window_start)。"""
-    session_id, messages, window_start = state
+    """分发 / 开头的命令。返回 (session_id, summary, window_start, messages)。"""
     if user_input == "/new":
         return handle_new()
     if user_input == "/resume":
@@ -280,14 +280,18 @@ def handle_command(user_input, state):
 
 
 def main() -> None:
+    # 启动时尝试恢复最近的会话；没有则保持空白（首条消息时才落库创建）
+    session_id, summary, window_start = None, None, 1
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     session = load_session()
-    session_id = session[0] if session else new_session()
-    messages, window_start = load_view(session_id)
-
-    if len(messages) > 1:  # 有可恢复的会话
-        print(f"已恢复会话 #{session_id}。")
-    else:
-        print(f"新会话 #{session_id}。")
+    if session:
+        s_summary, s_ws, s_messages = load_view(session[0])
+        if len(s_messages) > 1:  # 有消息才恢复
+            session_id = session[0]
+            summary, window_start, messages = s_summary, s_ws, s_messages
+            print(f"已恢复会话 {session_id[:8]}。")
+    if session_id is None:
+        print("Chatbot 已启动。")
     print("命令：/new 新会话，/resume 恢复历史会话；Ctrl+C 退出。")
 
     while True:
@@ -296,15 +300,17 @@ def main() -> None:
             if not user_input:
                 continue
 
-            if user_input.startswith("/"):
-                session_id, messages, window_start = handle_command(
-                    user_input, (session_id, messages, window_start)
+            if user_input.startswith("/"):  # 命令通道
+                session_id, summary, window_start, messages = handle_command(
+                    user_input, (session_id, summary, window_start, messages)
                 )
                 continue
 
+            if session_id is None:  # 首条消息时才创建会话
+                session_id = create_session(user_input)
+
             messages.append({"role": "user", "content": user_input})
             save_message(session_id, "user", user_input)
-            set_title(session_id, user_input)  # 首条用户消息生效
 
             stream = invoke(messages)
             print("AI: ", end="", flush=True)
