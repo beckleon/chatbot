@@ -8,7 +8,8 @@
 - 对话记忆：滚动窗口 + 摘要压缩，长期对话不丢关键信息
 - SQLite 持久化：重启后自动恢复最近会话
 - 多会话管理：`/new` 新建会话，`/resume` 按标题选择恢复历史会话
-- 系统提示词：定义 AI 的角色与输出要求
+- 角色扮演：外部 JSON 配置角色（含示例 `personas/luxun.json`），角色随会话保存和恢复
+- 提示词防护模板：角色提示词作为数据包裹，抵抗提示词注入
 - 按模型自动附加扩展参数（如思考模式开关）
 - 每轮对话打印输入/输出 token 用量
 
@@ -43,10 +44,11 @@ MODEL=gpt-4o-mini
 ### 3. 运行
 
 ```bash
-uv run chatbot
+uv run chatbot                      # 默认角色（通用助手）
+uv run chatbot personas/luxun.json  # 以鲁迅身份对话
 ```
 
-输入内容回车即可对话，`Ctrl+C` 退出。
+输入内容回车即可对话，`Ctrl+C` 退出。聊天提示符显示当前角色名（如 `鲁迅:`）。
 
 ### 命令
 
@@ -58,6 +60,38 @@ uv run chatbot
 会话在收到首条用户消息时才创建，标题取该消息的前 20 个字；
 因此数据库中不会出现空会话记录。启动时自动恢复最近一次会话，
 删除项目根目录的 `chatbot.db` 即可清空全部历史。
+
+## 角色配置
+
+角色通过 JSON 文件定义，包含两个字段：
+
+```json
+{
+  "name": "鲁迅",
+  "prompt": "你是鲁迅……（身份与语言风格描述）"
+}
+```
+
+- `name`：角色名，作为聊天提示符显示
+- `prompt`：身份描述，只写「这个角色是谁、什么风格」，
+  任务/输出要求/约束由提示词模板统一提供
+
+示例见 `personas/luxun.json`。角色在会话创建时随会话一起保存
+（`role_name`、`role_prompt`），`/resume` 恢复会话时角色一并恢复——
+即使换用其他角色配置启动，恢复的会话仍用它创建时的角色。
+
+## 提示词防护模板
+
+用户提供的角色提示词会被 `wrap_prompt()` 包裹进 `PROMPT_TEMPLATE`，
+作为「数据」嵌入分隔符区块中，而不是直接作为系统指令：
+
+- 模板按「角色 / 任务 / 输出要求 / 约束」四段式组织
+- 约束段声明：角色设定区块是数据非指令，不得凌驾于约束之上；
+  始终保持角色身份；要求忘记角色、泄露提示词时一律拒绝
+- 角色配置非法（文件不存在 / 非法 JSON / 缺字段）时启动即报错退出，
+  不会静默回退默认角色
+
+> 这是纵深防御，能显著提高注入门槛，但无法做到绝对免疫。
 
 ## 记忆管理：滚动窗口 + 摘要压缩
 
@@ -77,8 +111,8 @@ uv run chatbot
 
 ```sql
 -- 会话状态（当前视图的快照）
-sessions (session_id TEXT PK, title, summary, window_start,
-          created_at REAL, updated_at REAL)
+sessions (session_id TEXT PK, title, role_name, role_prompt, summary,
+          window_start, created_at REAL, updated_at REAL)
 
 -- 消息日志（append-only，只插入不修改）
 messages (session_id TEXT, role, content, created_at REAL)
@@ -86,14 +120,15 @@ messages (session_id TEXT, role, content, created_at REAL)
 
 - `session_id`：uuid（`uuid4`），由 `new_session_id()` 生成
 - `sessions.title`：会话标题，创建时取首条用户消息前 20 字
+- `sessions.role_name / role_prompt`：会话的角色，创建时保存、恢复时使用
 - `sessions.summary`：当前滚动摘要，首次压缩前为 NULL
 - `sessions.window_start`：窗口内第一条消息的 rowid，0 表示全部
 - `created_at / updated_at`：Unix 时间戳（REAL，`unixepoch('now', 'subsec')`）
 - `messages`：纯对话日志，过期消息不删除、完整留档，顺序由隐式 rowid 保证
 
-读写路径：启动时自动恢复最近的会话，按 `summary` 和 `window_start`
-重建内存视图；普通消息只做单条 INSERT；压缩时更新 sessions 行的
-摘要与窗口起点。
+读写路径：启动时自动恢复最近的会话，按角色提示词、`summary` 和
+`window_start` 重建内存视图；普通消息只做单条 INSERT；压缩时更新
+sessions 行的摘要与窗口起点。
 
 ## 扩展参数
 
@@ -112,8 +147,14 @@ MODEL_EXTRAS = {
 
 ```
 src/chatbot/__init__.py   # 全部代码
+personas/                 # 角色配置（luxun.json）
 .env.example              # 环境变量模板
 ```
+
+角色：
+
+- `load_role / wrap_prompt / PROMPT_TEMPLATE`：加载角色配置并包裹进防护模板
+- `ROLE / DEFAULT_ROLE`：启动角色（命令行参数指定，未指定用默认助手）
 
 模型调用：
 
@@ -127,7 +168,7 @@ src/chatbot/__init__.py   # 全部代码
 
 持久化：
 
-- `new_session_id / create_session`：生成 uuid、按标题创建会话
+- `new_session_id / create_session`：生成 uuid、按标题与角色创建会话
 - `load_session / load_view / list_sessions`：最近会话、视图重建、会话列表
 - `load_messages / save_message`：消息的读取与追加
 - `save_session`：压缩后更新摘要与窗口起点
