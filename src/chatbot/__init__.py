@@ -320,12 +320,36 @@ def handle_resume():
     return session_id, role_name, summary, window_start, messages
 
 
+def handle_help():
+    """处理 /help：列出所有支持的命令。"""
+    print("\n可用命令：")
+    print("  /new     新建会话（发送首条消息后落库）")
+    print("  /resume  列出所有历史会话，输入序号恢复")
+    print("  /exit    退出对话")
+    print("  /help    显示本帮助")
+
+
+def handle_exit():
+    """处理 /exit：退出对话。返回 None 通知主循环结束。"""
+    print("再见！")
+    return None
+
+
 def handle_command(user_input, state):
-    """分发 / 开头的命令。返回 (session_id, role_name, summary, window_start, messages)。"""
+    """分发 / 开头的命令。
+
+    返回 (session_id, role_name, summary, window_start, messages)；
+    /exit 返回 None 表示退出程序。
+    """
     if user_input == "/new":
         return handle_new()
     if user_input == "/resume":
         return handle_resume() or state  # 取消时保持原状态
+    if user_input == "/help":
+        handle_help()
+        return state
+    if user_input == "/exit":
+        return handle_exit()
     print(f"未知命令：{user_input}")
     return state
 
@@ -345,7 +369,7 @@ def main() -> None:
             print(f"已恢复会话 {session_id[:8]}（角色：{role_name}）。")
     if session_id is None:
         print(f"Chatbot 已启动（新会话角色：{ROLE['name']}）。")
-    print("命令：/new 新会话，/resume 恢复历史会话；Ctrl+C 退出。")
+    print("输入 /help 查看命令；Ctrl+C 退出。")
 
     while True:
         try:
@@ -354,10 +378,13 @@ def main() -> None:
                 continue
 
             if user_input.startswith("/"):  # 命令通道
-                session_id, role_name, summary, window_start, messages = handle_command(
+                result = handle_command(
                     user_input,
                     (session_id, role_name, summary, window_start, messages),
                 )
+                if result is None:  # /exit：退出
+                    break
+                session_id, role_name, summary, window_start, messages = result
                 continue
 
             if session_id is None:  # 首条消息时才创建会话

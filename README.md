@@ -56,6 +56,10 @@ uv run chatbot personas/luxun.json  # 以鲁迅身份对话
 | --- | --- |
 | `/new` | 新建会话（发送首条消息后才落库） |
 | `/resume` | 列出所有历史会话，输入序号恢复 |
+| `/exit` | 退出对话 |
+| `/help` | 显示所有命令及说明 |
+
+`Ctrl+C` 也可以随时退出。
 
 会话在收到首条用户消息时才创建，标题取该消息的前 20 个字；
 因此数据库中不会出现空会话记录。启动时自动恢复最近一次会话，
@@ -175,8 +179,9 @@ personas/                 # 角色配置（luxun.json）
 
 命令处理：
 
-- `handle_command`：`/` 命令统一分发
+- `handle_command`：`/` 命令统一分发（`/exit` 返回 None 表示退出）
 - `handle_new / handle_resume`：新建与恢复会话
+- `handle_help / handle_exit`：命令帮助与退出
 
 入口：
 
