@@ -325,6 +325,7 @@ def handle_help():
     print("\n可用命令：")
     print("  /new     新建会话（发送首条消息后落库）")
     print("  /resume  列出所有历史会话，输入序号恢复")
+    print("  /title <新标题>  修改当前会话的标题")
     print("  /exit    退出对话")
     print("  /help    显示本帮助")
 
@@ -335,21 +336,43 @@ def handle_exit():
     return None
 
 
+def handle_title(state, title):
+    """处理 /title：修改当前会话的标题。"""
+    session_id = state[0]
+    if session_id is None:
+        print("当前还没有会话，发送首条消息后再修改标题。")
+        return state
+    if not title:
+        print("用法：/title <新标题>")
+        return state
+    DB.execute(
+        "UPDATE sessions SET title = ?, updated_at = unixepoch('now', 'subsec')"
+        " WHERE session_id = ?",
+        (title, session_id),
+    )
+    DB.commit()
+    print(f"标题已改为：{title}")
+    return state
+
+
 def handle_command(user_input, state):
-    """分发 / 开头的命令。
+    """分发 / 开头的命令（命令与参数用空格分隔）。
 
     返回 (session_id, role_name, summary, window_start, messages)；
     /exit 返回 None 表示退出程序。
     """
-    if user_input == "/new":
+    command, _, arg = user_input.partition(" ")
+    if command == "/new":
         return handle_new()
-    if user_input == "/resume":
+    if command == "/resume":
         return handle_resume() or state  # 取消时保持原状态
-    if user_input == "/help":
+    if command == "/help":
         handle_help()
         return state
-    if user_input == "/exit":
+    if command == "/exit":
         return handle_exit()
+    if command == "/title":
+        return handle_title(state, arg.strip())
     print(f"未知命令：{user_input}")
     return state
 
