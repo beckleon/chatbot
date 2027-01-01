@@ -44,8 +44,8 @@ MODEL=gpt-4o-mini
 ### 3. 运行
 
 ```bash
-uv run chatbot                      # 默认角色（通用助手）
-uv run chatbot personas/luxun.json  # 以鲁迅身份对话
+uv run chatbot           # 默认角色（通用助手）
+uv run chatbot 鲁迅       # 按角色名启动（也可用文件名，如 luxun）
 ```
 
 输入内容回车即可对话，`Ctrl+C` 退出。聊天提示符显示当前角色名（如 `鲁迅:`）。
@@ -57,6 +57,8 @@ uv run chatbot personas/luxun.json  # 以鲁迅身份对话
 | `/new` | 新建会话（发送首条消息后才落库） |
 | `/resume` | 列出所有历史会话，输入序号恢复 |
 | `/title <新标题>` | 修改当前会话的标题 |
+| `/switch <角色名>` | 运行时切换角色（不带名字切回助手） |
+| `/list_role` | 列出所有支持的角色及说明 |
 | `/exit` | 退出对话 |
 | `/help` | 显示所有命令及说明 |
 
@@ -69,22 +71,28 @@ uv run chatbot personas/luxun.json  # 以鲁迅身份对话
 
 ## 角色配置
 
-角色通过 JSON 文件定义，包含两个字段：
+角色通过 JSON 文件存放在 `personas/` 目录下，启动参数直接给角色名
+（先按文件名匹配，如 `luxun`；再按 `name` 字段匹配，如 `鲁迅`）：
 
 ```json
 {
   "name": "鲁迅",
+  "description": "冷峻的现代文学奠基人，民国白话，带点讽刺",
   "prompt": "你是鲁迅……（身份与语言风格描述）"
 }
 ```
 
 - `name`：角色名，作为聊天提示符显示
+- `description`：一句话简介，`/list_role` 列表使用（可选）
 - `prompt`：身份描述，只写「这个角色是谁、什么风格」，
   任务/输出要求/约束由提示词模板统一提供
 
-示例见 `personas/luxun.json`。角色在会话创建时随会话一起保存
-（`role_name`、`role_prompt`），`/resume` 恢复会话时角色一并恢复——
-即使换用其他角色配置启动，恢复的会话仍用它创建时的角色。
+内置角色：猫娘（catgirl）、孔子（confucius）、鲁迅（luxun）。
+
+角色在会话创建时随会话一起保存（`role_name`、`role_prompt`），
+`/resume` 恢复会话时角色一并恢复——即使换用其他角色启动，
+恢复的会话仍用它保存的角色。`/switch` 在运行时切换当前会话的角色，
+同时更新库中的 `role_name` / `role_prompt`，之后新建的会话也使用新角色。
 
 ## 提示词防护模板
 
@@ -153,14 +161,15 @@ MODEL_EXTRAS = {
 
 ```
 src/chatbot/__init__.py   # 全部代码
-personas/                 # 角色配置（luxun.json）
+personas/                 # 角色配置（catgirl / confucius / luxun）
 .env.example              # 环境变量模板
 ```
 
 角色：
 
 - `load_role / wrap_prompt / PROMPT_TEMPLATE`：加载角色配置并包裹进防护模板
-- `ROLE / DEFAULT_ROLE`：启动角色（命令行参数指定，未指定用默认助手）
+- `list_roles / find_role`：扫描 personas 目录、按名查找角色
+- `ROLE / DEFAULT_ROLE`：当前角色（启动参数指定，未指定用默认助手）
 
 模型调用：
 
@@ -184,6 +193,7 @@ personas/                 # 角色配置（luxun.json）
 - `handle_command`：`/` 命令统一分发（命令与参数空格分隔，`/exit` 返回 None 表示退出）
 - `handle_new / handle_resume`：新建与恢复会话
 - `handle_title`：修改当前会话标题
+- `handle_switch / handle_list_role`：运行时切换角色、列出可用角色
 - `handle_help / handle_exit`：命令帮助与退出
 
 入口：

@@ -37,18 +37,27 @@ def wrap_prompt(role_prompt: str) -> str:
     return PROMPT_TEMPLATE.format(prompt=role_prompt)
 
 
-DEFAULT_ROLE = {"name": "助手", "prompt": wrap_prompt(DEFAULT_ROLE_PROMPT)}
+DEFAULT_ROLE = {
+    "name": "助手",
+    "prompt": wrap_prompt(DEFAULT_ROLE_PROMPT),
+    "description": "默认通用助手",
+}
 
 
 def load_role(path):
-    """从 JSON 文件加载角色配置（字段：name、prompt）。失败时给出提示并退出。
+    """从 JSON 文件加载角色配置（字段：name、prompt、可选 description）。
 
-    角色提示词会被包裹进防护模板，作为数据而非指令进入系统提示词。
+    失败时给出提示并退出。角色提示词会被包裹进防护模板，
+    作为数据而非指令进入系统提示词。
     """
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return {"name": data["name"], "prompt": wrap_prompt(data["prompt"])}
+        return {
+            "name": data["name"],
+            "prompt": wrap_prompt(data["prompt"]),
+            "description": data.get("description", ""),
+        }
     except FileNotFoundError:
         sys.exit(f"错误：角色配置文件不存在: {path}")
     except json.JSONDecodeError as e:
@@ -57,8 +66,41 @@ def load_role(path):
         sys.exit(f"错误：角色配置缺少字段或类型不对: {path}（{e}）")
 
 
-# 启动时解析一次：新会话使用该角色（命令行第 1 个参数为配置文件路径）
-ROLE = load_role(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_ROLE
+PERSONAS_DIR = "personas"  # 角色文档目录
+
+
+def list_roles():
+    """列出 personas 目录下所有角色（含 name/prompt/description）。"""
+    roles = []
+    if os.path.isdir(PERSONAS_DIR):
+        for filename in sorted(os.listdir(PERSONAS_DIR)):
+            if filename.endswith(".json"):
+                roles.append(load_role(os.path.join(PERSONAS_DIR, filename)))
+    return roles
+
+
+def find_role(role_name):
+    """按 role_name 查找角色：先按文件名，再按 name 字段；找不到返回 None。"""
+    path = os.path.join(PERSONAS_DIR, f"{role_name}.json")
+    if os.path.exists(path):  # 文件名匹配，如 luxun → personas/luxun.json
+        return load_role(path)
+    for role in list_roles():  # name 字段匹配，如 鲁迅
+        if role["name"] == role_name:
+            return role
+    return None
+
+
+# 启动时解析一次：新会话使用该角色（命令行第 1 个参数为 role_name）
+if len(sys.argv) > 1:
+    _startup_role = find_role(sys.argv[1])
+    if _startup_role is None:
+        names = "、".join(r["name"] for r in list_roles()) or "（无）"
+        sys.exit(
+            f"错误：在 {PERSONAS_DIR}/ 下找不到角色「{sys.argv[1]}」，可用角色：{names}"
+        )
+    ROLE = _startup_role
+else:
+    ROLE = DEFAULT_ROLE
 
 WINDOW = 3  # 滑动窗口：保留最近 WINDOW 轮对话（每轮 user/assistant 两条）
 
@@ -323,11 +365,13 @@ def handle_resume():
 def handle_help():
     """处理 /help：列出所有支持的命令。"""
     print("\n可用命令：")
-    print("  /new     新建会话（发送首条消息后落库）")
-    print("  /resume  列出所有历史会话，输入序号恢复")
+    print("  /new        新建会话（发送首条消息后落库）")
+    print("  /resume     列出所有历史会话，输入序号恢复")
     print("  /title <新标题>  修改当前会话的标题")
-    print("  /exit    退出对话")
-    print("  /help    显示本帮助")
+    print("  /list_role  列出所有支持的角色")
+    print("  /switch <角色名>  运行时切换角色（不带名字切回助手）")
+    print("  /exit       退出对话")
+    print("  /help       显示本帮助")
 
 
 def handle_exit():
@@ -355,6 +399,37 @@ def handle_title(state, title):
     return state
 
 
+def handle_list_role():
+    """处理 /list_role：列出所有支持的角色及简短说明。"""
+    print("\n可用角色（/switch <角色名> 可运行时切换）：")
+    for role in [DEFAULT_ROLE] + list_roles():
+        mark = "（当前）" if role["name"] == ROLE["name"] else ""
+        print(f"  {role['name']}  {role['description']}{mark}")
+
+
+def handle_switch(state, role_name):
+    """处理 /switch：运行时切换角色，不带角色名则切回默认助手。"""
+    global ROLE
+    role = DEFAULT_ROLE if not role_name else find_role(role_name)
+    if role is None:
+        names = "、".join(r["name"] for r in list_roles()) or "（无）"
+        print(f"找不到角色「{role_name}」，可用角色：{names}")
+        return state
+
+    ROLE = role  # 之后新建的会话也使用该角色
+    session_id, _, summary, window_start, messages = state
+    messages = [{"role": "system", "content": role["prompt"]}] + messages[1:]
+    if session_id is not None:  # 已有会话：同步更新库中角色
+        DB.execute(
+            "UPDATE sessions SET role_name = ?, role_prompt = ?,"
+            " updated_at = unixepoch('now', 'subsec') WHERE session_id = ?",
+            (role["name"], role["prompt"], session_id),
+        )
+        DB.commit()
+    print(f"已切换角色：{role['name']}")
+    return session_id, role["name"], summary, window_start, messages
+
+
 def handle_command(user_input, state):
     """分发 / 开头的命令（命令与参数用空格分隔）。
 
@@ -373,6 +448,11 @@ def handle_command(user_input, state):
         return handle_exit()
     if command == "/title":
         return handle_title(state, arg.strip())
+    if command == "/list_role":
+        handle_list_role()
+        return state
+    if command == "/switch":
+        return handle_switch(state, arg.strip())
     print(f"未知命令：{user_input}")
     return state
 
