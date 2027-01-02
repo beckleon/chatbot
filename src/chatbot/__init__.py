@@ -137,6 +137,8 @@ DB.execute(
         role_prompt TEXT NOT NULL,
         summary TEXT,
         window_start INTEGER NOT NULL DEFAULT 0,
+        summary_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        summary_completion_tokens INTEGER NOT NULL DEFAULT 0,
         created_at REAL NOT NULL DEFAULT (unixepoch('now', 'subsec')),
         updated_at REAL NOT NULL DEFAULT (unixepoch('now', 'subsec'))
     )
@@ -148,6 +150,8 @@ DB.execute(
         session_id TEXT NOT NULL REFERENCES sessions(session_id),
         role TEXT NOT NULL,
         content TEXT NOT NULL,
+        prompt_tokens INTEGER,
+        completion_tokens INTEGER,
         created_at REAL NOT NULL DEFAULT (unixepoch('now', 'subsec'))
     )
     """
@@ -169,8 +173,8 @@ def invoke(messages, stream=True):
     )
 
 
-def render(stream) -> str:
-    """流式打印模型响应，返回完整回复文本。"""
+def render(stream):
+    """流式打印模型响应，返回 (完整回复文本, token 用量或 None)。"""
     reply = ""
     usage = None
     for chunk in stream:
@@ -188,11 +192,11 @@ def render(stream) -> str:
             f"[tokens] 输入: {usage.prompt_tokens} | "
             f"输出: {usage.completion_tokens} | 总计: {usage.total_tokens}"
         )
-    return reply
+    return reply, usage
 
 
 def summarize(transcript):
-    """调用大模型把过期对话压缩成摘要。"""
+    """调用大模型把过期对话压缩成摘要。返回 (摘要文本, token 用量或 None)。"""
     resp = invoke(
         [
             {
@@ -203,7 +207,7 @@ def summarize(transcript):
         ],
         stream=False,
     )
-    return resp.choices[0].message.content
+    return resp.choices[0].message.content, resp.usage
 
 
 def select_expired(messages, window_start):
@@ -226,21 +230,21 @@ def build_transcript(old_summary, expired):
 def compress(messages, window_start):
     """历史达到 2*WINDOW 轮时，把最旧的 WINDOW 轮压缩成摘要，空出 WINDOW 轮空间。
 
-    返回 (新的 messages, 新的 window_start)。
+    返回 (新的 messages, 新的 window_start, 摘要调用的用量或 None)。
     """
     selected = select_expired(messages, window_start)
     if selected is None:
-        return messages, window_start
+        return messages, window_start, None
     old_summary, expired, keep = selected
 
     print("[正在压缩历史...]")
-    summary = summarize(build_transcript(old_summary, expired))
+    summary, usage = summarize(build_transcript(old_summary, expired))
     new_messages = [
         messages[0],
         {"role": "system", "content": "以下是之前对话的摘要：\n" + summary},
         *keep,
     ]
-    return new_messages, len(new_messages) - len(keep)  # 新窗口起始：跳过 system + 摘要
+    return new_messages, len(new_messages) - len(keep), usage  # 新窗口起始：跳过 system + 摘要
 
 
 def new_session_id() -> str:
@@ -305,17 +309,24 @@ def list_sessions():
     ).fetchall()
 
 
-def save_message(session_id, role, content) -> None:
-    """追加一条消息到 messages 表（append-only）。"""
+def save_message(session_id, role, content, usage=None) -> None:
+    """追加一条消息到 messages 表（append-only），assistant 消息附带 token 用量。"""
     DB.execute(
-        "INSERT INTO messages (session_id, role, content) VALUES (?, ?, ?)",
-        (session_id, role, content),
+        "INSERT INTO messages (session_id, role, content, prompt_tokens, completion_tokens)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (
+            session_id,
+            role,
+            content,
+            usage.prompt_tokens if usage else None,
+            usage.completion_tokens if usage else None,
+        ),
     )
     DB.commit()
 
 
-def save_session(session_id, summary) -> None:
-    """按 session_id 更新会话状态：摘要与窗口起点。
+def save_session(session_id, summary, usage=None) -> None:
+    """按 session_id 更新会话状态：摘要与窗口起点，并累计摘要调用的 token 用量。
 
     窗口起点 = 最新 WINDOW*2 条消息中最早的 rowid（即压缩后保留轮次的第一条）。
     """
@@ -323,9 +334,18 @@ def save_session(session_id, summary) -> None:
         "UPDATE sessions SET summary = ?,"
         " window_start = (SELECT MIN(rowid) FROM (SELECT rowid FROM messages"
         "   WHERE session_id = ? ORDER BY rowid DESC LIMIT ?)),"
+        " summary_prompt_tokens = summary_prompt_tokens + ?,"
+        " summary_completion_tokens = summary_completion_tokens + ?,"
         " updated_at = unixepoch('now', 'subsec')"
         " WHERE session_id = ?",
-        (summary, session_id, WINDOW * 2, session_id),
+        (
+            summary,
+            session_id,
+            WINDOW * 2,
+            usage.prompt_tokens if usage else 0,
+            usage.completion_tokens if usage else 0,
+            session_id,
+        ),
     )
     DB.commit()
 
@@ -370,6 +390,7 @@ def handle_help():
     print("  /title <新标题>  修改当前会话的标题")
     print("  /list_role  列出所有支持的角色")
     print("  /switch <角色名>  运行时切换角色（不带名字切回助手）")
+    print("  /stats    统计当前会话的 token 用量")
     print("  /exit       退出对话")
     print("  /help       显示本帮助")
 
@@ -405,6 +426,34 @@ def handle_list_role():
     for role in [DEFAULT_ROLE] + list_roles():
         mark = "（当前）" if role["name"] == ROLE["name"] else ""
         print(f"  {role['name']}  {role['description']}{mark}")
+
+
+def handle_stats(state):
+    """处理 /stats：统计当前会话的 token 用量（对话 + 摘要压缩）。"""
+    session_id = state[0]
+    if session_id is None:
+        print("当前还没有会话，暂无统计数据。")
+        return state
+    turns, input_tokens, output_tokens = DB.execute(
+        "SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0),"
+        " COALESCE(SUM(completion_tokens), 0)"
+        " FROM messages WHERE session_id = ? AND role = 'assistant'",
+        (session_id,),
+    ).fetchone()
+    s_input, s_output = DB.execute(
+        "SELECT summary_prompt_tokens, summary_completion_tokens"
+        " FROM sessions WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    total = input_tokens + output_tokens + s_input + s_output
+    print(f"\n当前会话统计（{turns} 轮对话）：")
+    print(
+        f"[tokens] 对话累计: 输入 {input_tokens} | 输出 {output_tokens} |"
+        f" 小计 {input_tokens + output_tokens}"
+    )
+    print(f"[tokens] 摘要累计: 输入 {s_input} | 输出 {s_output} | 小计 {s_input + s_output}")
+    print(f"[tokens] 总计: {total}")
+    return state
 
 
 def handle_switch(state, role_name):
@@ -453,6 +502,8 @@ def handle_command(user_input, state):
         return state
     if command == "/switch":
         return handle_switch(state, arg.strip())
+    if command == "/stats":
+        return handle_stats(state)
     print(f"未知命令：{user_input}")
     return state
 
@@ -498,14 +549,16 @@ def main() -> None:
 
             stream = invoke(messages)
             print(f"{role_name}: ", end="", flush=True)
-            reply = render(stream)
+            reply, usage = render(stream)
             messages.append({"role": "assistant", "content": reply})
-            save_message(session_id, "assistant", reply)
+            save_message(session_id, "assistant", reply, usage)
 
             # 窗口满 2*WINDOW 轮才压缩（与每 WINDOW 轮一次的节奏等价）
             if len(messages) - window_start >= WINDOW * 4:
-                messages, window_start = compress(messages, window_start)
-                save_session(session_id, messages[1]["content"])
+                messages, window_start, summary_usage = compress(
+                    messages, window_start
+                )
+                save_session(session_id, messages[1]["content"], summary_usage)
         except KeyboardInterrupt:
             print("\n再见！")
             break

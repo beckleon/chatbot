@@ -11,7 +11,7 @@
 - 角色扮演：外部 JSON 配置角色（含示例 `personas/luxun.json`），角色随会话保存和恢复
 - 提示词防护模板：角色提示词作为数据包裹，抵抗提示词注入
 - 按模型自动附加扩展参数（如思考模式开关）
-- 每轮对话打印输入/输出 token 用量
+- 每轮对话打印输入/输出 token 用量，`/stats` 查看会话累计（含摘要压缩）
 
 ## 快速开始
 
@@ -59,6 +59,7 @@ uv run chatbot 鲁迅       # 按角色名启动（也可用文件名，如 luxu
 | `/title <新标题>` | 修改当前会话的标题 |
 | `/switch <角色名>` | 运行时切换角色（不带名字切回助手） |
 | `/list_role` | 列出所有支持的角色及说明 |
+| `/stats` | 统计当前会话的 token 用量（对话 + 摘要） |
 | `/exit` | 退出对话 |
 | `/help` | 显示所有命令及说明 |
 
@@ -126,10 +127,12 @@ uv run chatbot 鲁迅       # 按角色名启动（也可用文件名，如 luxu
 ```sql
 -- 会话状态（当前视图的快照）
 sessions (session_id TEXT PK, title, role_name, role_prompt, summary,
-          window_start, created_at REAL, updated_at REAL)
+          window_start, summary_prompt_tokens, summary_completion_tokens,
+          created_at REAL, updated_at REAL)
 
 -- 消息日志（append-only，只插入不修改）
-messages (session_id TEXT, role, content, created_at REAL)
+messages (session_id TEXT, role, content, prompt_tokens, completion_tokens,
+          created_at REAL)
 ```
 
 - `session_id`：uuid（`uuid4`），由 `new_session_id()` 生成
@@ -137,12 +140,28 @@ messages (session_id TEXT, role, content, created_at REAL)
 - `sessions.role_name / role_prompt`：会话的角色，创建时保存、恢复时使用
 - `sessions.summary`：当前滚动摘要，首次压缩前为 NULL
 - `sessions.window_start`：窗口内第一条消息的 rowid，0 表示全部
+- `sessions.summary_prompt_tokens / summary_completion_tokens`：
+  摘要压缩调用的累计 token 用量
 - `created_at / updated_at`：Unix 时间戳（REAL，`unixepoch('now', 'subsec')`）
-- `messages`：纯对话日志，过期消息不删除、完整留档，顺序由隐式 rowid 保证
+- `messages`：纯对话日志，过期消息不删除、完整留档，顺序由隐式 rowid 保证；
+  assistant 行附带该轮调用的 `prompt_tokens / completion_tokens`
 
 读写路径：启动时自动恢复最近的会话，按角色提示词、`summary` 和
 `window_start` 重建内存视图；普通消息只做单条 INSERT；压缩时更新
-sessions 行的摘要与窗口起点。
+sessions 行的摘要、窗口起点并累计摘要用量。
+
+## Token 用量统计
+
+- 每轮对话的用量随 assistant 消息落库（messages 表）
+- 每次摘要压缩的用量累计到 sessions 表
+- `/stats` 输出当前会话的分项统计，跨重启有效：
+
+```
+当前会话统计（9 轮对话）：
+[tokens] 对话累计: 输入 90 | 输出 18 | 小计 108
+[tokens] 摘要累计: 输入 100 | 输出 10 | 小计 110
+[tokens] 总计: 218
+```
 
 ## 扩展参数
 
@@ -185,8 +204,8 @@ personas/                 # 角色配置（catgirl / confucius / luxun）
 
 - `new_session_id / create_session`：生成 uuid、按标题与角色创建会话
 - `load_session / load_view / list_sessions`：最近会话、视图重建、会话列表
-- `load_messages / save_message`：消息的读取与追加
-- `save_session`：压缩后更新摘要与窗口起点
+- `load_messages / save_message`：消息的读取与追加（assistant 行含 token 用量）
+- `save_session`：压缩后更新摘要、窗口起点并累计摘要用量
 
 命令处理：
 
@@ -194,6 +213,7 @@ personas/                 # 角色配置（catgirl / confucius / luxun）
 - `handle_new / handle_resume`：新建与恢复会话
 - `handle_title`：修改当前会话标题
 - `handle_switch / handle_list_role`：运行时切换角色、列出可用角色
+- `handle_stats`：统计当前会话 token 用量
 - `handle_help / handle_exit`：命令帮助与退出
 
 入口：
